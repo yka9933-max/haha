@@ -21,9 +21,23 @@ console.info('[Auto Rewrite] FIX 已加载 · build 2026-12-05c · fetch 层兜�
                     const role = String((last && last.role) || '').toLowerCase();
                     const hasTools = Array.isArray(last && last.tool_calls) && last.tool_calls.length > 0;
                     if ((role === 'assistant' || role === 'model') && !hasTools) {
-                        msgs.push({ role: 'user', content: guardText });
+                        // 优先用本次重写真正的修改意见（插件在重写开始时写入 __arwTailText），
+                        // 没有才退回通用收尾语。这样模型最后读到的就是「按这些意见改这一段」。
+                        const wanted = String(globalThis.__arwTailText || '').trim();
+                        const text = wanted || guardText;
+                        if (wanted) {
+                            const probe = wanted.slice(0, 24);
+                            for (let i = msgs.length - 2; i >= 0; i--) {
+                                const m = msgs[i];
+                                if (m && m.role === 'user' && typeof m.content === 'string' && m.content.includes(probe)) {
+                                    msgs.splice(i, 1);
+                                    break;
+                                }
+                            }
+                        }
+                        msgs.push({ role: 'user', content: text });
                         init = Object.assign({}, init, { body: JSON.stringify(body) });
-                        console.debug('[Auto Rewrite] FIX: fetch 层补 user 收尾（末尾原为 ' + role + '）');
+                        console.debug('[Auto Rewrite] FIX: fetch 层补 user 收尾（末尾原为 ' + role + '，' + (wanted ? '内容=修改意见 ' + text.length + ' 字' : '内容=通用收尾语') + '）');
                     }
                 }
             }
@@ -962,6 +976,8 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         }
         prepareMvu(job);
         const instruction = finalFeedbackToRewriter + (job.mvu?.active ? mvuFeedback : '');
+        // 让 fetch 层兜底拿到本次重写真正的修改意见（末尾那条 user 会用它）。
+        globalThis.__arwTailText = instruction;
         if (canRewriteInplace()) {
             await prepareInplace(job, instruction);
         } else {
@@ -1007,6 +1023,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             if (!job.stopRequested || !job.stoppedDraft || !sameJob(job)) throw error;
         } finally {
             job.generationFinished = true;
+            globalThis.__arwTailText = '';
             clearRewriterExtraPrompts(getContext(), job);
             // Release connection route before presetRoute triggers saveSettingsDebounced()
             // so MVU waiting periods never persist temporary rewrite connection settings.
