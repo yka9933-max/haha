@@ -1,4 +1,38 @@
-console.info('[Auto Rewrite] FIX 已加载 · build 2026-12-05 · user-tail guard + inplace depth fix');
+console.info('[Auto Rewrite] FIX 已加载 · build 2026-12-05c · fetch 层兜底 + 意见置尾');
+// ===== FIX(gemini-tail) v3 · 最外层兜底 =====
+// 有些酒馆（尤其打包版/旧版）不会触发 CHAT_COMPLETION_PROMPT_READY，或者那条事件里改
+// 数组会被别的扩展覆盖。这里直接拦发往 /api/backends/chat-completions/generate 的 fetch，
+// 在真正发出去之前检查 messages：最后一条是 assistant 就补一条 user。
+// 这条路径与提示词事件无关，任何 SillyTavern 版本都适用。
+(function installFetchTailGuard() {
+    if (globalThis.__arwFetchTailGuard) return;
+    const originalFetch = globalThis.fetch;
+    if (typeof originalFetch !== 'function') return;
+    globalThis.__arwFetchTailGuard = true;
+    const guardText = '【收尾指令】上面是你上一轮已经写好的内容。请直接输出按最新要求生成的完整正文，不要解释、不要复述本条指令。';
+    globalThis.fetch = function (input, init) {
+        try {
+            const url = typeof input === 'string' ? input : (input && input.url) || '';
+            if (url.includes('/api/backends/chat-completions/generate') && init && typeof init.body === 'string') {
+                const body = JSON.parse(init.body);
+                const msgs = body && body.messages;
+                if (Array.isArray(msgs) && msgs.length) {
+                    const last = msgs[msgs.length - 1];
+                    const role = String((last && last.role) || '').toLowerCase();
+                    const hasTools = Array.isArray(last && last.tool_calls) && last.tool_calls.length > 0;
+                    if ((role === 'assistant' || role === 'model') && !hasTools) {
+                        msgs.push({ role: 'user', content: guardText });
+                        init = Object.assign({}, init, { body: JSON.stringify(body) });
+                        console.debug('[Auto Rewrite] FIX: fetch 层补 user 收尾（末尾原为 ' + role + '）');
+                    }
+                }
+            }
+        } catch (error) {
+            console.debug('[Auto Rewrite] FIX: fetch 层兜底跳过', error);
+        }
+        return originalFetch.call(this, input, init);
+    };
+})();
 import * as core from '../../../../script.js';
 import { getContext } from '../../../extensions.js';
 import { getPresetManager } from '../../../preset-manager.js';
