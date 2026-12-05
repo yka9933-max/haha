@@ -1,0 +1,39 @@
+推到 GitHub 的两步（你来做，约 1 分钟）
+=====================================
+
+一、在 GitHub 网页新建一个空仓库
+--------------------------------
+1. 打开 https://github.com/new
+2. Repository name 填：SillyTavern-Auto-Rewrite-Studio-fix
+3. 选 Public
+4. **不要**勾 "Add a README file"、"Add .gitignore"、"Choose a license"（保持空仓库）
+5. 点 Create repository
+6. 复制页面上给出的地址，形如：
+   https://github.com/你的用户名/SillyTavern-Auto-Rewrite-Studio-fix.git
+
+二、把本地这份提交推上去
+------------------------
+本地仓库已经建好并提交完了：
+C:\Users\YE\Desktop\cards\SillyTavern-Auto-Rewrite-Studio-gh
+
+在 PowerShell 里执行（把 <地址> 换成上面复制的）：
+
+  cd C:\Users\YE\Desktop\cards\SillyTavern-Auto-Rewrite-Studio-gh
+  git remote add origin <地址>
+  git push -u origin master
+
+第一次推送会弹出浏览器窗口让你登录 GitHub，登录并授权后就会自动传完。
+
+三、推完之后
+------------
+1. 手机 App 里的酒馆 → 扩展 → 安装扩展 → 粘贴：
+   https://github.com/你的用户名/SillyTavern-Auto-Rewrite-Studio-fix
+   （SillyTavern 的扩展安装器只认仓库地址，所以必须传上去）
+2. 装完刷新页面，控制台应出现：
+   [Auto Rewrite] FIX 已加载 · build 2026-12-05 · user-tail guard + inplace depth fix
+
+四、说明
+--------
+这份是基于原仓库 jgu75968-boop/SillyTavern-Auto-Rewrite-Studio 的修改版，
+沿用原 AGPL-3.0 协议，原作者署名在 LICENSE / README.md 里保留，
+具体改动见 README-FIX.md。
