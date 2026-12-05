@@ -1,0 +1,1573 @@
+console.info('[Auto Rewrite] FIX 已加载 · build 2026-12-05 · user-tail guard + inplace depth fix');
+import * as core from '../../../../script.js';
+import { getContext } from '../../../extensions.js';
+import { getPresetManager } from '../../../preset-manager.js';
+import { promptManager, settingsToUpdate } from '../../../openai.js';
+import { SWIPE_STATE } from '../../../constants.js';
+import { hasPendingFileAttachment } from '../../../chats.js';
+import { getRegexedString, regex_placement } from '../../regex/engine.js';
+import { createWorkbenchUI } from './src/workbench-ui.js';
+import { createModelRouting } from './model-routing.js';
+import { normalizeEntry, ensureFeedbackLibrary, composedFeedback, rebindCharacter } from './feedback-library.js';
+import { createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
+import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuChat, waitMvuWindow } from './mvu-compat.js';
+import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
+    recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js';
+import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback } from './revisions.js';
+import { DEFAULT_CRITIC_SYSTEM_PROMPT, DEFAULT_DUAL_HANDOFF_TEMPLATE, buildRewriteInstructionFromCritique, findTurnUserInput, runCriticStage } from './src/critic-engine.js';
+import {
+    deleteCritiqueCache,
+    getCritiqueCache,
+    markCritiqueStage2Result,
+    saveCritiqueCache,
+    updateCritiqueCacheText,
+} from './src/critic-cache.js';
+import { createStaleStreamGuard } from './src/stream-guard.js';
+import {
+    inspectMvuExtraStatus,
+    prepareDeferredMvuForJob,
+    rollbackDeferredMvuSeed,
+    triggerMvuExtraAnalysis,
+} from './src/mvu-defer.js';
+import {
+    inspectDatabaseUpdateStatus,
+    triggerDatabaseUpdate,
+} from './src/database-defer.js';
+import {
+    createStoryOracleBridge,
+    inspectStoryOracleStatus,
+} from './src/story-oracle-defer.js';
+import {
+    applyRewriterExtensionPrompts,
+    applyTailRewriterPrompts,
+    buildRewriterPromptPlan,
+    clearRewriterExtraPrompts,
+    normalizeRewriterPromptSettings,
+} from './src/rewriter-prompt.js';
+import { createPresetRouting } from './src/preset-routing.js';
+import { describeAuxConfig } from './src/aux-api.js';
+import {
+    DEFAULT_FEEDBACK,
+    DEFAULT_FEEDBACK_NAME,
+    EXTENDED_FEEDBACK,
+    EXTENDED_FEEDBACK_NAME,
+    ensureBuiltinFeedbackPresets,
+} from './src/builtin-prompts.js';
+
+const KEY = 'rewrite_writer';
+const STUDIO_RUNTIME = Symbol.for('st.auto-rewrite-studio.runtime');
+const LEGACY_RUNTIME = Symbol.for('st.auto-rewrite.standalone');
+const LEGACY_FEEDBACK_SIGNATURE = '先谈谈你的分析，1500字左右，使用<pre>...<pre> 标签包裹';
+
+let installed = false;
+let ui;
+let cycle;
+let pending;
+let running;
+let scheduler;
+let storyOracleBridge;
+let sequence = 0;
+let mvuReadyAt = 0;
+let status = '等待下一次生成';
+const subscriptions = [];
+const quickDrafts = new Map();
+const routing = createModelRouting();
+const presetRouting = createPresetRouting({
+    getContext,
+    getPresetManager,
+    settingsToUpdate,
+    getPromptManager: () => promptManager,
+});
+const streamGuard = createStaleStreamGuard();
+
+function defaultAuxCustomApi(temp = 0.5) {
+    return {
+        url: '',
+        key: '',
+        model: '',
+        temperature: temp,
+        maxTokens: 4096,
+        timeoutSec: 120,
+        stream: false,
+        reasoningEffort: '',
+        excludeParams: '',
+    };
+}
+
+function getQuickDraft(key = chatKey()) {
+    let draft = quickDrafts.get(key);
+    if (!draft) {
+        draft = { text: '', mode: 'append', open: false };
+        quickDrafts.set(key, draft);
+    }
+    return draft;
+}
+
+function updateQuickDraft(patch = {}) {
+    const draft = getQuickDraft();
+    if (typeof patch.text === 'string') draft.text = patch.text;
+    if (patch.mode === 'append' || patch.mode === 'replace') draft.mode = patch.mode;
+    if (typeof patch.open === 'boolean') draft.open = patch.open;
+    ui?.refresh();
+}
+
+export function normalizeSettings(raw) {
+    const target = raw && typeof raw === 'object' ? raw : {};
+    let changed = false;
+
+    if (typeof target.auto !== 'boolean') { target.auto = false; changed = true; }
+    if (typeof target.feedback !== 'string' || !target.feedback.trim()) {
+        target.feedback = DEFAULT_FEEDBACK;
+        changed = true;
+    }
+    if (typeof target.profileId !== 'string') { target.profileId = ''; changed = true; }
+    if (typeof target.model !== 'string') { target.model = ''; changed = true; }
+    if (typeof target.rewriterPreset !== 'string') { target.rewriterPreset = ''; changed = true; }
+    if (typeof target.rewriterPresetPromptsOnly !== 'boolean') { target.rewriterPresetPromptsOnly = false; changed = true; }
+
+    if (ensureFeedbackLibrary(target, target.feedback === DEFAULT_FEEDBACK ? DEFAULT_FEEDBACK_NAME : undefined)) {
+        changed = true;
+    }
+
+    for (const entry of target.feedbackEntries ?? []) {
+        if (typeof entry?.content === 'string' && entry.content.includes(LEGACY_FEEDBACK_SIGNATURE)) {
+            entry.content = entry.content.replace(LEGACY_FEEDBACK_SIGNATURE, '先谈谈你的分析，1500字左右，使用<pre>...</pre> 标签包裹');
+            changed = true;
+        }
+    }
+    if (ensureBuiltinFeedbackPresets(target)) {
+        changed = true;
+    }
+
+    // v4 Studio fields
+    if (target.pipelineMode !== 'unified' && target.pipelineMode !== 'dual') {
+        target.pipelineMode = 'unified';
+        changed = true;
+    }
+    if (typeof target.deferMvuExtraAnalysis !== 'boolean') {
+        target.deferMvuExtraAnalysis = false;
+        changed = true;
+    }
+    if (typeof target.deferDatabaseUpdate !== 'boolean') {
+        target.deferDatabaseUpdate = false;
+        changed = true;
+    }
+    if (typeof target.deferStoryOracleDiagnose !== 'boolean') {
+        target.deferStoryOracleDiagnose = false;
+        changed = true;
+    }
+
+    if (!target.critic || typeof target.critic !== 'object') {
+        target.critic = {};
+        changed = true;
+    }
+    const criticDefaults = {
+        apiMode: 'connection_profile',
+        profileId: '',
+        maxTokens: 8192,
+        maxInputChars: 0,
+        timeoutSec: 120,
+        contextTurns: 6,
+        includeCharCard: true,
+        includeWorldInfo: true,
+        includeExternalMemory: true,
+        includeMvuState: true,
+        draftDelivery: 'in_chat',
+        includeBaseFeedbackInHandoff: false,
+        reviewBeforeRewrite: false,
+        cacheCritique: true,
+        systemPrompt: DEFAULT_CRITIC_SYSTEM_PROMPT,
+        handoffTemplate: DEFAULT_DUAL_HANDOFF_TEMPLATE,
+    };
+    for (const [k, v] of Object.entries(criticDefaults)) {
+        if (target.critic[k] === undefined) { target.critic[k] = v; changed = true; }
+    }
+    if (!target.critic.customApi || typeof target.critic.customApi !== 'object') {
+        target.critic.customApi = defaultAuxCustomApi(0.5);
+        changed = true;
+    } else {
+        for (const [k, v] of Object.entries(defaultAuxCustomApi(0.5))) {
+            if (target.critic.customApi[k] === undefined) { target.critic.customApi[k] = v; changed = true; }
+        }
+    }
+
+    if (!target.analyzer || typeof target.analyzer !== 'object') {
+        target.analyzer = {};
+        changed = true;
+    }
+    const analyzerDefaults = {
+        apiMode: 'same_as_critic',
+        profileId: '',
+        maxTokens: 4096,
+        timeoutSec: 120,
+    };
+    for (const [k, v] of Object.entries(analyzerDefaults)) {
+        if (target.analyzer[k] === undefined) { target.analyzer[k] = v; changed = true; }
+    }
+    if (!target.analyzer.customApi || typeof target.analyzer.customApi !== 'object') {
+        target.analyzer.customApi = defaultAuxCustomApi(0.4);
+        changed = true;
+    } else {
+        for (const [k, v] of Object.entries(defaultAuxCustomApi(0.4))) {
+            if (target.analyzer.customApi[k] === undefined) { target.analyzer.customApi[k] = v; changed = true; }
+        }
+    }
+
+    if (!target.ui || typeof target.ui !== 'object') {
+        target.ui = {};
+        changed = true;
+    }
+    const uiDefaults = {
+        theme: 'ink',
+        experienceMode: 'pro',
+        showTopbarButton: false,
+        showFloatingOrb: true,
+        orbPos: null,
+        orbPosMobile: null,
+        autoCheckUpdate: true,
+        beautifyPrePlan: true,
+    };
+    for (const [k, v] of Object.entries(uiDefaults)) {
+        if (target.ui[k] === undefined) { target.ui[k] = v; changed = true; }
+    }
+    if (target.ui.experienceMode !== 'easy' && target.ui.experienceMode !== 'pro') {
+        target.ui.experienceMode = 'pro';
+        changed = true;
+    }
+    // Migrate legacy v4.0-alpha theme names to Editorial Ink themes
+    if (target.ui.theme === 'studio' || target.ui.theme === 'slate') {
+        target.ui.theme = 'ink';
+        changed = true;
+    } else if (target.ui.theme === 'paper') {
+        target.ui.theme = 'ivory';
+        changed = true;
+    }
+
+    if (normalizeRewriterPromptSettings(target)) {
+        changed = true;
+    }
+
+    if (!Array.isArray(target.promptSnapshots)) {
+        target.promptSnapshots = [];
+        changed = true;
+    }
+
+    return { settings: target, changed };
+}
+
+function settings() {
+    const all = getContext().extensionSettings;
+    if (!all[KEY] || typeof all[KEY] !== 'object') all[KEY] = {};
+    const { settings: normalized, changed } = normalizeSettings(all[KEY]);
+    all[KEY] = normalized;
+    if (changed) getContext().saveSettingsDebounced();
+    return all[KEY];
+}
+
+function saveSettings() {
+    getContext().saveSettingsDebounced();
+}
+
+function savePromptSnapshot({ targetKind, targetId = '', targetName = '', previousContent = '', note = '' }) {
+    const cfg = settings();
+    const snap = {
+        id: `snap-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        createdAt: Date.now(),
+        targetKind,
+        targetId,
+        targetName,
+        previousContent: String(previousContent ?? ''),
+        note: String(note || '').slice(0, 120),
+    };
+    cfg.promptSnapshots.unshift(snap);
+    if (cfg.promptSnapshots.length > 25) cfg.promptSnapshots.length = 25;
+    saveSettings();
+    return snap;
+}
+
+function restorePromptSnapshot(snapshotId) {
+    const cfg = settings();
+    const idx = cfg.promptSnapshots.findIndex(s => s.id === snapshotId);
+    if (idx < 0) return { ok: false, reason: '快照不存在' };
+    const snap = cfg.promptSnapshots[idx];
+    if (snap.targetKind === 'critic_system') {
+        cfg.critic.systemPrompt = snap.previousContent;
+    } else if (snap.targetKind === 'dual_handoff') {
+        cfg.critic.handoffTemplate = snap.previousContent;
+    } else if (snap.targetKind === 'feedback_entry') {
+        const entry = cfg.feedbackEntries.find(e => e.id === snap.targetId);
+        if (!entry) return { ok: false, reason: '原条目已被删除，无法原地恢复' };
+        entry.content = snap.previousContent;
+    } else if (snap.targetKind === 'rewriter_extra') {
+        const entry = cfg.rewriterPrompt?.entries?.find(e => e.id === snap.targetId);
+        if (!entry) return { ok: false, reason: '原重写注入条目已被删除，无法原地恢复' };
+        entry.content = snap.previousContent;
+    } else {
+        return { ok: false, reason: '未知快照类型' };
+    }
+    saveSettings();
+    return { ok: true, snapshot: snap };
+}
+
+function chatKey(ctx = getContext()) {
+    return `${ctx.groupId ?? ''}|${ctx.characterId ?? ''}|${ctx.getCurrentChatId() ?? ''}`;
+}
+
+function isSingleChat(ctx) {
+    return !ctx.groupId && ctx.characterId != null;
+}
+
+function composerBusy() {
+    return Boolean(document.getElementById('send_textarea')?.value.trim()) || hasPendingFileAttachment();
+}
+
+function rewriteBlocker(ctx = getContext()) {
+    if (core.isChatSaving) return '正在保存聊天';
+    const streamStatus = streamGuard.classify(ctx.streamingProcessor, {
+        isSendPress: Boolean(core.is_send_press),
+        isChatSaving: Boolean(core.isChatSaving),
+        isSwiping: core.swipeState === SWIPE_STATE.SWIPING,
+    });
+    if (streamStatus) return streamStatus;
+    if (core.swipeState === SWIPE_STATE.SWIPING) return '正在切换回复版本';
+    if (core.swipeState === SWIPE_STATE.EDITING
+        || document.querySelector('#chat :is(.edit_textarea, .reasoning_edit_textarea, .mes_edit_textarea)')) return '正在编辑消息';
+    if (mvuBusy()) return '正在解析 MVU 变量';
+    return '';
+}
+
+function isIdle(ctx = getContext()) {
+    return !rewriteBlocker(ctx);
+}
+
+function setStatus(text) {
+    status = text;
+    ui?.refresh();
+}
+
+function clearPending() {
+    scheduler?.cancel();
+    cycle?.notice?.finish(false);
+    if (cycle) cycle.notice = null;
+    pending = null;
+}
+
+const beginNotice = () => globalThis[Symbol.for('st.generation-notifications.sequence.v1')]?.begin?.() ?? null;
+
+function matches(attempt, ctx = getContext(), checkText = true) {
+    const last = ctx.chat.at(-1);
+    return chatKey(ctx) === attempt.key && isSingleChat(ctx)
+        && last === attempt.message && !last.is_user && !last.is_system
+        && ctx.chat.length - 1 === attempt.index
+        && (last.swipe_id ?? 0) === attempt.swipeId && (!checkText || last.mes === attempt.text);
+}
+
+function latestReply(ctx = getContext()) {
+    const message = ctx.chat.at(-1);
+    if (!isSingleChat(ctx) || !message || message.is_user || message.is_system || !message.mes?.trim() || message.mes.trim() === '...') return null;
+    return { key: chatKey(ctx), index: ctx.chat.length - 1, message, text: message.mes, swipeId: message.swipe_id ?? 0 };
+}
+
+function getMultiVersionFloors() {
+    const ctx = getContext();
+    const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+    const floors = [];
+    for (let i = chat.length - 1; i >= 0; i--) {
+        const msg = chat[i];
+        if (!msg || msg.is_user || msg.is_system) continue;
+        const swipes = Array.isArray(msg.swipes) && msg.swipes.length
+            ? msg.swipes.map(t => (typeof t === 'string' ? t : ''))
+            : [String(msg.mes ?? '')];
+        const currentSwipe = Number.isInteger(msg.swipe_id) ? msg.swipe_id : 0;
+        if (currentSwipe >= 0 && currentSwipe < swipes.length && typeof msg.mes === 'string' && msg.mes) {
+            swipes[currentSwipe] = msg.mes;
+        }
+        const versions = swipes.map((text, idx) => {
+            const infoExtra = msg.swipe_info?.[idx]?.extra?.[REVISION]
+                ?? (idx === currentSwipe ? msg.extra?.[REVISION] : null);
+            const isOriginal = !infoExtra;
+            const modeLabel = !infoExtra
+                ? (idx === 0 ? '初稿' : `原稿 #${idx + 1}`)
+                : (infoExtra.pipelineMode === 'dual' ? '双模型审校版' : '一体化重写版');
+            return {
+                swipeId: idx,
+                label: `第 ${idx + 1} 版 · ${modeLabel}`,
+                shortLabel: idx === 0 ? '初稿 v1' : `第 ${idx + 1} 版`,
+                text,
+                isOriginal,
+                isCurrent: idx === currentSwipe,
+                revision: infoExtra || null,
+                sendDate: msg.swipe_info?.[idx]?.send_date || msg.send_date || '',
+            };
+        });
+        floors.push({
+            index: i,
+            name: msg.name || ctx.name2 || 'Assistant',
+            currentSwipe,
+            versionCount: versions.length,
+            hasMultiple: versions.length >= 2,
+            preview: String(msg.mes || '').replace(/\s+/g, ' ').slice(0, 60),
+            versions,
+        });
+    }
+    return floors;
+}
+
+function getRevisionHistory() {
+    const floors = getMultiVersionFloors();
+    const records = [];
+    for (const floor of floors) {
+        for (let i = floor.versions.length - 1; i >= 0; i--) {
+            const v = floor.versions[i];
+            if (!v.revision) continue;
+            records.push({
+                floorIndex: floor.index,
+                charName: floor.name,
+                swipeId: v.swipeId,
+                versionLabel: v.label,
+                pipelineMode: v.revision.pipelineMode || 'unified',
+                critique: v.revision.critique || '',
+                criticModel: v.revision.criticModel || '',
+                criticElapsedMs: v.revision.criticElapsedMs || 0,
+                rewriteModel: v.revision.rewriteModel || '',
+                feedbackUsed: v.revision.feedbackUsed || '',
+                automatic: Boolean(v.revision.automatic),
+                stopped: Boolean(v.revision.stopped),
+                timing: v.revision.timing || null,
+                sourceSwipe: Number(v.revision.sourceSwipe) || 0,
+                originalSwipe: Number(v.revision.originalSwipe) || 0,
+                preview: v.text.replace(/\s+/g, ' ').slice(0, 120),
+            });
+        }
+    }
+    return records;
+}
+
+function getSavedCritiqueForReply(reply) {
+    if (!reply?.key || typeof reply.text !== 'string') return null;
+    return getCritiqueCache({
+        chatKey: reply.key,
+        floorIndex: reply.index,
+        swipeId: reply.swipeId,
+        draftText: reply.text,
+    });
+}
+
+function saveCritiqueForReply(reply, payload = {}) {
+    if (!reply?.key || typeof reply.text !== 'string') return null;
+    return saveCritiqueCache({
+        chatKey: reply.key,
+        floorIndex: reply.index,
+        swipeId: reply.swipeId,
+        draftText: reply.text,
+        ...payload,
+    });
+}
+
+function view() {
+    const ctx = getContext();
+    const reply = running && chatKey(ctx) === running.key && ctx.chat[running.index] === running.source
+        ? liveReply(running) ?? { ...running.attempt, message: running.source, preview: !running.cancelled && running.stage !== 'critique' }
+        : latestReply(ctx);
+    const saved = reply?.message.extra?.[REVISION];
+    const blocker = rewriteBlocker(ctx);
+    const waiting = Boolean(manualWait && reply && manualWait.key === reply.key && manualWait.index === reply.index);
+    const busyComposer = composerBusy();
+    const swipeCount = reply?.message?.swipes?.length || 1;
+    const activePipeline = running?.pipelineMode || settings().pipelineMode;
+    const savedCritique = activePipeline === 'dual' && !running && reply
+        ? getSavedCritiqueForReply(reply)
+        : null;
+    return {
+        reply,
+        link: running ? null : versionLink(reply),
+        status,
+        busy: Boolean(running),
+        stage: running?.stage || '',
+        pipelineMode: activePipeline,
+        savedCritique,
+        cancelled: Boolean(running?.cancelled),
+        stopping: Boolean(running?.stopRequested),
+        stopped: Boolean(saved?.stopped),
+        networkLabelAtStart: running?.networkLabelAtStart,
+        receiving: Boolean(running?.generating && !running.generationFinished && !running.replyReceived && !running.stopRequested && !running.cancelled),
+        canBrowse: Boolean(running && !running.cancelled && running.stage !== 'critique' && chatKey(ctx) === running.key && ctx.chat[running.index] === running.source),
+        idle: !blocker,
+        canRewrite: !running && !busyComposer && (!blocker || blocker === '正在保存聊天'),
+        waiting,
+        waitingReason: waiting ? manualWait.blocker : '',
+        blocker,
+        composerBusy: busyComposer,
+        timing: running?.timing ?? saved?.timing,
+        hasMultipleVersions: swipeCount >= 2,
+        swipeCount,
+        quick: { ...getQuickDraft(reply?.key ?? chatKey(ctx)) },
+    };
+}
+
+async function openVersions() {
+    const job = running;
+    if (!job || !sameJob(job) || getContext().chat[job.index] !== job.source) return;
+    try {
+        const { openReadOnlySwipePicker } = await import('../../../swipe-picker.js');
+        if (typeof openReadOnlySwipePicker !== 'function') {
+            globalThis.toastr?.info('当前酒馆版本未提供生成期间的原生版本记录。');
+            return;
+        }
+        if (!sameJob(job) || getContext().chat[job.index] !== job.source) return;
+        const swipes = job.original.swipes?.length ? [...job.original.swipes] : [job.original.mes];
+        swipes[job.attempt.swipeId] = job.attempt.text;
+        await openReadOnlySwipePicker(job.index, { ...job.original, swipes, swipe_id: job.attempt.swipeId }, { depth: 0 });
+    } catch (error) {
+        console.warn('[Auto Rewrite] Opening version history', error);
+        globalThis.toastr?.warning('未能打开原生版本记录。');
+    }
+}
+
+let manualWaitId = 0;
+let manualWait = null;
+
+async function manualRewrite(attempt, options = {}) {
+    if (running) return;
+    const ctx = getContext();
+    let reply = latestReply(ctx);
+    if (!reply) {
+        globalThis.toastr?.info('当前单人聊天暂无可重写的最新回复。');
+        ui?.refresh();
+        return;
+    }
+    if (attempt && (attempt.key !== reply.key || attempt.index !== reply.index)) {
+        ui?.refresh();
+        return;
+    }
+    if (composerBusy()) {
+        globalThis.toastr?.info('请先发送或清空输入框中的草稿与附件。');
+        ui?.refresh();
+        return;
+    }
+    if (manualWait && manualWait.key === reply.key && manualWait.index === reply.index && manualWait.swipeId === reply.swipeId) {
+        return;
+    }
+    const waitId = ++manualWaitId;
+    const transient = new Set(['正在保存聊天', '正在完成回复收尾', '正在切换回复版本']);
+    let blocker = rewriteBlocker(ctx);
+    const startedAt = Date.now();
+    try {
+        while (blocker && transient.has(blocker) && Date.now() - startedAt < (blocker === '正在保存聊天' ? 15000 : 4000)) {
+            manualWait = { id: waitId, key: reply.key, index: reply.index, swipeId: reply.swipeId, blocker };
+            ui?.refresh();
+            await new Promise(resolve => setTimeout(resolve, 100));
+            if (!installed || running || waitId !== manualWaitId) return;
+            const nextCtx = getContext();
+            const nextReply = latestReply(nextCtx);
+            if (!nextReply || nextReply.key !== reply.key || nextReply.index !== reply.index || composerBusy()) return;
+            reply = nextReply;
+            blocker = rewriteBlocker(nextCtx);
+        }
+    } finally {
+        if (manualWait?.id === waitId) {
+            manualWait = null;
+            ui?.refresh();
+        }
+    }
+    if (!installed || running || waitId !== manualWaitId) return;
+    if (blocker) {
+        globalThis.toastr?.info(`${blocker}，请稍后再试。`);
+        ui?.refresh();
+        return;
+    }
+    clearPending();
+    if (cycle) cycle.attempted = true;
+    void rewrite(reply, false, null, options);
+}
+
+async function reuseSavedCritiqueRewrite(attempt = null, overrideCritique = null) {
+    if (settings().pipelineMode !== 'dual') {
+        globalThis.toastr?.info('复用已保存审稿意见仅适用于「双模型分离（独立审稿）」模式。');
+        return;
+    }
+    const reply = attempt || latestReply(getContext());
+    if (!reply) {
+        globalThis.toastr?.info('当前单人聊天暂无可重写的最新回复。');
+        return;
+    }
+    if (typeof overrideCritique === 'string' && overrideCritique.trim()) {
+        updateCritiqueCacheText({
+            chatKey: reply.key,
+            floorIndex: reply.index,
+            swipeId: reply.swipeId,
+            draftText: reply.text,
+            critique: overrideCritique.trim(),
+        });
+    }
+    const saved = getSavedCritiqueForReply(reply);
+    if (!saved) {
+        globalThis.toastr?.info('当前回复暂无已保存的独立审稿意见，请先执行一次审稿。');
+        ui?.refresh();
+        return;
+    }
+    await manualRewrite(reply, { reuseCritique: true });
+}
+
+function saveCritiqueEditForReply(attempt, newText) {
+    const reply = attempt || latestReply(getContext());
+    if (!reply) return null;
+    const clean = String(newText ?? '').trim();
+    if (!clean) return null;
+    const updated = updateCritiqueCacheText({
+        chatKey: reply.key,
+        floorIndex: reply.index,
+        swipeId: reply.swipeId,
+        draftText: reply.text,
+        critique: clean,
+    });
+    ui?.sync();
+    ui?.refresh();
+    return updated;
+}
+
+function clearSavedCritiqueForReply(attempt) {
+    const reply = attempt || latestReply(getContext());
+    if (!reply) return false;
+    const ok = deleteCritiqueCache({
+        chatKey: reply.key,
+        floorIndex: reply.index,
+        swipeId: reply.swipeId,
+    });
+    ui?.sync();
+    ui?.refresh();
+    return ok;
+}
+
+async function applyQuickAndRewrite(text, mode = 'append') {
+    updateQuickDraft({ text: String(text || '').trim(), mode, open: true });
+    ui?.closeWorkbench?.();
+    await manualRewrite();
+}
+
+function cancelOngoingJob() {
+    if (!running) return;
+    if (running.stage === 'critique') {
+        running.cancelled = true;
+        running.criticAbort?.abort();
+        setStatus('已取消独立审稿');
+    } else if (running.generating) {
+        getContext().stopGeneration?.();
+    } else if (!running.generationFinished) {
+        // Still waiting for MVU parse window before generation starts
+        running.cancelled = true;
+        setStatus('已取消重写');
+    }
+}
+
+async function jump(attempt, target) {
+    if (!attempt || running || !isIdle() || !matches(attempt)) return;
+    clearPending();
+    try { await jumpVersion(attempt, target); }
+    catch (error) { console.error('[Auto Rewrite] Version switch', error); globalThis.toastr?.warning('版本切换未完成，请等保存结束后重试。'); }
+    finally { ui?.refresh(); }
+}
+
+function subscribe(type, handler) {
+    if (!type) return;
+    const ctx = getContext();
+    ctx.eventSource.on(type, handler);
+    subscriptions.push([type, handler]);
+}
+
+function queue() {
+    if (!installed || !settings().auto || !pending || running) return;
+    scheduler?.request();
+}
+
+function drainQueue() {
+    if (!installed || !settings().auto || !pending || running) return;
+    const attempt = pending;
+    const ctx = getContext();
+    if (!cycle || cycle.id !== attempt.cycleId || cycle.attempted || !matches(attempt, ctx, false)) {
+        clearPending();
+        setStatus('聊天或回复已变化，已取消本次自动重写');
+        return;
+    }
+    const blocker = rewriteBlocker(ctx);
+    if (blocker) { setStatus(blocker); scheduler?.retry(); return; }
+    if (composerBusy()) { setStatus('输入框有草稿或附件，暂缓自动重写'); scheduler?.retry(); return; }
+    attempt.text = attempt.message.mes;
+    if (!attempt.text?.trim() || attempt.text.trim() === '...') { clearPending(); return; }
+    cycle.attempted = true;
+    const notice = cycle.notice;
+    cycle.notice = null;
+    clearPending();
+    void rewrite(attempt, true, notice);
+}
+
+function sameJob(job) {
+    return installed && running === job && !job.cancelled && chatKey() === job.key;
+}
+
+function stoppedReply(job) {
+    if (job.inplace) return getInplaceReply(job);
+    if (!ownsTail(job)) return null;
+    const ctx = getContext();
+    for (let index = ctx.chat.length - 1; index > job.index + 1; index--) {
+        const message = ctx.chat[index];
+        if (!message.is_user && !message.is_system && message.mes?.trim() && message.mes.trim() !== '...') return message;
+    }
+    return null;
+}
+
+function appendFeedback(ctx, text, job) {
+    const message = {
+        name: ctx.name1,
+        is_user: true,
+        is_system: false,
+        send_date: new Date().toISOString(),
+        mes: ctx.substituteParams(getRegexedString(text, regex_placement.USER_INPUT)),
+        extra: { [TEMP]: { id: job.id, sourceIndex: job.index } },
+    };
+    if (!message.mes.trim()) throw new Error('修改意见被用户输入正则清空');
+    remember(job);
+    const avatar = core.user_avatar;
+    if (avatar && Object.hasOwn(ctx.powerUserSettings?.personas ?? {}, avatar)) {
+        message.force_avatar = ctx.getThumbnailUrl('persona', avatar);
+    }
+    const index = ctx.chat.length;
+    ctx.chat.push(message);
+    if (ctx.chatMetadata) ctx.chatMetadata.tainted = true;
+    ctx.addOneMessage(message, { scroll: false });
+    return { message, index };
+}
+
+async function rewrite(attempt, automatic = true, notice = null, options = {}) {
+    if (running) { notice?.finish(false); return; }
+    const ctx = getContext();
+    const cfg = settings();
+    const quick = getQuickDraft(attempt.key);
+    const quickText = quick.text.trim();
+    const quickMode = quick.mode === 'replace' ? 'replace' : 'append';
+    const baseFeedback = composedFeedback(cfg).text;
+    const feedback = quickText
+        ? (quickMode === 'replace' || !baseFeedback
+            ? quickText
+            : `${baseFeedback}\n\n【本轮即时修改意见（最高优先级）】\n${quickText}`)
+        : baseFeedback;
+
+    if (!feedback && cfg.pipelineMode !== 'dual') {
+        notice?.finish(false);
+        setStatus('当前没有生效的修改意见，请启用条目或填写即时意见');
+        ui?.openWorkbench?.('library');
+        return;
+    }
+    if (!matches(attempt, ctx) || !isIdle(ctx) || composerBusy()) { notice?.finish(false); return; }
+
+    const now = Date.now();
+    const firstStarted = Date.parse(attempt.message.gen_started);
+    const isDual = cfg.pipelineMode === 'dual';
+    const reuseRequested = isDual && Boolean(options?.reuseCritique);
+    const job = {
+        id: `rewrite-${now.toString(36)}-${Math.random().toString(36).slice(2)}`,
+        key: attempt.key,
+        index: attempt.index,
+        attempt,
+        source: attempt.message,
+        original: structuredClone(attempt.message),
+        prefix: ctx.chat.slice(0, attempt.index),
+        cancelled: false,
+        savedOnlyCancel: false,
+        generating: false,
+        automatic,
+        pipelineMode: isDual ? 'dual' : 'unified',
+        stage: isDual && !reuseRequested ? 'critique' : 'rewrite',
+        reusedCritique: reuseRequested,
+        critiqueSaved: false,
+        critique: '',
+        criticModel: '',
+        criticElapsedMs: 0,
+        feedbackSummary: feedback,
+        extraPromptPlan: buildRewriterPromptPlan(cfg, isDual ? 'dual' : 'unified'),
+        extraInjectionKeys: [],
+        extraPromptArmed: false,
+        notice: notice ?? beginNotice(),
+        quickUsedText: quickText,
+        timing: {
+            startedAt: automatic && Number.isFinite(firstStarted) ? Math.min(firstStarted, now) : now,
+            rewriteStartedAt: now,
+        },
+    };
+    running = job;
+
+    try {
+        let finalFeedbackToRewriter = feedback;
+
+        // ===== Stage 1 (Dual Mode): Independent Critic Model (or Reuse Saved Critique) =====
+        if (isDual) {
+            let acceptedCritique = '';
+            let criticModelLabel = '';
+            let criticElapsedMs = 0;
+            let resolvedUserInput = '';
+
+            if (reuseRequested) {
+                const cached = typeof options.reuseCritique === 'object'
+                    ? options.reuseCritique
+                    : getSavedCritiqueForReply(attempt);
+                if (!cached || !String(cached.critique || '').trim()) {
+                    throw new Error('未找到当前回复对应的已保存审稿意见，请先执行一次独立审稿');
+                }
+                acceptedCritique = String(cached.critique).trim();
+                criticModelLabel = cached.criticModel
+                    ? (cached.criticModel.includes('已保存复用') ? cached.criticModel : `${cached.criticModel}（已保存复用）`)
+                    : '已保存审稿意见';
+                criticElapsedMs = Number(cached.criticElapsedMs) || 0;
+                resolvedUserInput = cached.userInput || findTurnUserInput(ctx.chat, attempt.index).text;
+                job.critiqueSaved = true;
+                setStatus('已加载保存的审稿意见，直接进入阶段 2/2 重写');
+            } else {
+                job.criticAbort = new AbortController();
+                const criticLabel = describeAuxConfig(cfg.critic);
+                setStatus(`阶段 1/2 独立审稿 · ${criticLabel}`);
+                const criticRes = await runCriticStage({
+                    draftText: attempt.text,
+                    targetIndex: attempt.index,
+                    baseFeedback,
+                    quickText,
+                    quickMode,
+                    criticConfig: cfg.critic,
+                    signal: job.criticAbort.signal,
+                });
+                job.criticAbort = null;
+                if (!sameJob(job)) throw new Error('审稿已取消或聊天已变化');
+
+                acceptedCritique = String(criticRes.critique || '').trim();
+                criticModelLabel = criticRes.modelLabel;
+                criticElapsedMs = criticRes.elapsedMs;
+                resolvedUserInput = criticRes.userInput;
+
+                // Persist Stage 1 critique immediately so a Stage 2 429/timeout/error never loses it
+                if (cfg.critic.cacheCritique !== false && acceptedCritique) {
+                    saveCritiqueForReply(attempt, {
+                        critique: acceptedCritique,
+                        userInput: resolvedUserInput,
+                        criticModel: criticModelLabel,
+                        criticElapsedMs,
+                        baseFeedback,
+                        quickText,
+                        stage2Failed: false,
+                        lastError: '',
+                    });
+                    job.critiqueSaved = true;
+                }
+
+                if (cfg.critic.reviewBeforeRewrite && typeof ui?.confirmCritique === 'function') {
+                    setStatus('等待确认审稿意见…');
+                    const decision = await ui.confirmCritique({
+                        critique: acceptedCritique,
+                        modelLabel: criticModelLabel,
+                        elapsedMs: criticElapsedMs,
+                        draftText: attempt.text,
+                        canSaveOnly: cfg.critic.cacheCritique !== false,
+                    });
+                    const editedText = String(decision?.critique ?? '').trim();
+                    if (cfg.critic.cacheCritique !== false && editedText) {
+                        saveCritiqueForReply(attempt, {
+                            critique: editedText,
+                            userInput: resolvedUserInput,
+                            criticModel: criticModelLabel,
+                            criticElapsedMs,
+                            baseFeedback,
+                            quickText,
+                            stage2Failed: false,
+                            lastError: '',
+                        });
+                        job.critiqueSaved = true;
+                    }
+                    if (!decision?.confirmed || !sameJob(job)) {
+                        job.cancelled = true;
+                        if (decision?.savedOnly) {
+                            job.savedOnlyCancel = true;
+                            throw new Error('审稿意见已暂存');
+                        }
+                        throw new Error('已取消本次审稿重写');
+                    }
+                    acceptedCritique = editedText || acceptedCritique;
+                }
+            }
+
+            job.critique = acceptedCritique;
+            job.criticModel = criticModelLabel;
+            job.criticElapsedMs = criticElapsedMs;
+
+            const delivery = cfg.critic.draftDelivery || 'in_chat';
+            job.skipInplaceDraft = delivery === 'inline_text';
+            finalFeedbackToRewriter = buildRewriteInstructionFromCritique({
+                critique: acceptedCritique,
+                draftText: attempt.text,
+                userInput: resolvedUserInput,
+                baseFeedback,
+                quickText,
+                handoffTemplate: cfg.critic.handoffTemplate,
+                includeBaseFeedback: Boolean(cfg.critic.includeBaseFeedbackInHandoff),
+                embedDraftAndInput: delivery === 'inline_text' || delivery === 'both',
+            });
+
+            // Re-verify chat remained intact while critic ran
+            if (!sameJob(job) || !matches(attempt, getContext())) {
+                throw new Error('审稿期间聊天或回复已变化，已安全保留原稿');
+            }
+            if (composerBusy()) {
+                throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
+            }
+            job.stage = 'rewrite';
+        }
+
+        // ===== Stage 2: Native Rewriter Execution =====
+        setStatus(isDual ? '阶段 2/2 准备重写正文' : '正在准备重写');
+        if (cfg.deferMvuExtraAnalysis) {
+            const deferRes = prepareDeferredMvuForJob(ctx, job);
+            job.mvuDeferred = deferRes.active;
+            job.mvuSeedRollback = deferRes.seeded ? deferRes.rollbackInfo : null;
+        }
+        prepareMvu(job);
+        const instruction = finalFeedbackToRewriter + (job.mvu?.active ? mvuFeedback : '');
+        if (canRewriteInplace()) {
+            await prepareInplace(job, instruction);
+        } else {
+            const { message, index } = appendFeedback(ctx, instruction, job);
+            job.feedback = message;
+            resetMvuFeedback(job);
+            markStaging(job);
+            await ctx.saveChat();
+            if (!sameJob(job) || getContext().chat.at(-1) !== message) throw new Error('重写已取消或聊天已变化');
+            await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_SENT, index);
+            if (!sameJob(job) || getContext().chat.at(-1) !== message) throw new Error('重写已取消或聊天已变化');
+            await ctx.eventSource.emit(ctx.eventTypes.USER_MESSAGE_RENDERED, index);
+            if (!sameJob(job) || getContext().chat.at(-1) !== message) throw new Error('重写已取消或聊天已变化');
+            resetMvuFeedback(job);
+        }
+        if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
+        if (composerBusy()) throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
+        if (job.mvu?.active && (!job.mvuDeferred || mvuBusy())) {
+            setStatus('等待 MVU 解析窗口');
+            await waitMvuWindow(mvuReadyAt, () => sameJob(job) && (job.inplace ? ownsInplace(job) : getContext().chat.at(-1) === job.feedback));
+            if (composerBusy()) throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
+        }
+
+        job.route = routing.acquire({ ...settings() }, () => sameJob(job) && job.generating && !mvuBusy());
+        job.presetRoute = presetRouting.acquire({ ...settings() });
+        job.networkLabelAtStart = document.querySelector('#generation_network_status > [role="status"]');
+        const liveCtx = getContext();
+        job.extraPromptPlan = buildRewriterPromptPlan(settings(), job.pipelineMode);
+        applyRewriterExtensionPrompts(liveCtx, job, job.inplace ? 'swipe' : 'normal', {
+            fallbackTailToInChat: liveCtx.mainApi !== 'openai',
+            promptTypes: core.extension_prompt_types,
+            promptRoles: core.extension_prompt_roles,
+        });
+        job.extraPromptArmed = Boolean(job.extraPromptPlan?.enabled);
+        job.generating = true;
+        const presetSuffix = job.presetRoute?.active ? ` · 预设：${job.presetRoute.label}` : '';
+        setStatus(`${isDual ? '阶段 2/2 正在重写' : (automatic ? '正在自动重写' : '正在重写')} · ${job.route.label}${presetSuffix}`);
+        let last;
+        try {
+            if (job.inplace) last = await generateInplace(job);
+            else { await getContext().generate('normal', { automatic_trigger: true }); last = getContext().chat.at(-1); }
+        } catch (error) {
+            if (!job.stopRequested || !job.stoppedDraft || !sameJob(job)) throw error;
+        } finally {
+            job.generationFinished = true;
+            clearRewriterExtraPrompts(getContext(), job);
+            // Release connection route before presetRoute triggers saveSettingsDebounced()
+            // so MVU waiting periods never persist temporary rewrite connection settings.
+            job.route?.release();
+            job.presetRoute?.release();
+        }
+        if (job.stopRequested && job.stoppedDraft) last = job.stoppedDraft;
+        if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
+        if (!last || (!job.inplace && last === job.source) || last.is_user || last.is_system || !last.mes?.trim() || last.mes.trim() === '...') {
+            throw new Error('未收到可用的重写正文');
+        }
+        if (!job.stopRequested) setStatus(job.mvu?.active ? '正在整理重写稿的 MVU 变量' : '正在保存重写稿');
+        await finishMvu(job, last, () => sameJob(job) && (job.inplace ? ownsInplace(job)
+            : job.stopRequested ? ownsTail(job) : getContext().chat.at(-1) === last));
+        job.timing.finishedAt ??= Date.now();
+        if (job.inplace) await commitInplace(job, last);
+        else await collapse(job, last);
+        job.completed = true;
+        if (isDual && job.critiqueSaved) {
+            markCritiqueStage2Result({
+                chatKey: job.key,
+                floorIndex: job.index,
+                swipeId: job.attempt.swipeId,
+                draftText: job.attempt.text,
+                failed: false,
+                error: '',
+            });
+        }
+        if (!job.stopRequested && !job.cancelled && job.quickUsedText) {
+            const currentQuick = getQuickDraft(job.key);
+            if (currentQuick.text.trim() === job.quickUsedText) {
+                currentQuick.text = '';
+                currentQuick.open = false;
+            }
+        }
+        setStatus(job.stopRequested
+            ? '已停止，当前重写稿已保留，原稿仍在上一版'
+            : (isDual
+                ? (job.reusedCritique ? '已复用保存的审稿意见完成重写，可在工作台查看字级对比' : '双模型审校重写已完成，可在工作台查看字级对比')
+                : '重写已完成，原稿已保存为上一版'));
+        if (job.mvuDeferred && !job.stopRequested && !job.cancelled) {
+            setStatus(cfg.deferDatabaseUpdate ? '重写已完成，正在触发 MVU 额外模型解析与数据库更新…' : '重写已完成，正在触发 MVU 额外模型解析…');
+            setTimeout(() => {
+                if (!installed || chatKey() !== job.key) return;
+                void triggerMvuExtraAnalysis(getContext()).then(res => {
+                    if (!res.triggered) {
+                        globalThis.toastr?.info(`重写稿已保留；未能自动触发 MVU 额外模型解析（${res.reason}），请手动点击 MVU 按钮解析。`, '墨韵审校');
+                    }
+                }).catch(err => {
+                    console.warn('[Auto Rewrite] Deferred MVU extra analysis failed:', err);
+                });
+            }, 150);
+        } else if (job.mvuPending) {
+            globalThis.toastr?.info(job.stopRequested
+                ? '重写稿已保留；变量尚未解析完成，暂沿用本轮初始状态，请在正文完整后重新解析变量。'
+                : '重写稿已保留；未收到新的 MVU 变量快照，已暂沿用本轮初始变量，如需更新请手动重新解析变量。');
+        }
+        if (cfg.deferDatabaseUpdate && !job.stopRequested && !job.cancelled) {
+            if (!job.mvuDeferred) setStatus('重写已完成，正在触发数据库增量更新…');
+            setTimeout(() => {
+                if (!installed || chatKey() !== job.key) return;
+                void triggerDatabaseUpdate().then(res => {
+                    if (!res.triggered) {
+                        globalThis.toastr?.info(`重写稿已保留；未能自动触发数据库更新（${res.reason}）。`, '墨韵审校');
+                    }
+                }).catch(err => {
+                    console.warn('[Auto Rewrite] Deferred database update failed:', err);
+                });
+            }, job.mvuDeferred ? 450 : 200);
+        }
+    } catch (error) {
+        job.timing.finishedAt ??= Date.now();
+        if (isDual && job.critiqueSaved && !job.savedOnlyCancel && !job.completed) {
+            markCritiqueStage2Result({
+                chatKey: job.key,
+                floorIndex: job.index,
+                swipeId: job.attempt.swipeId,
+                draftText: job.attempt.text,
+                failed: true,
+                error: error?.message || '阶段 2 重写未完成',
+            });
+        }
+        if (!job.settled && job.stopRequested && job.stoppedDraft && sameJob(job)) {
+            setStatus('已停止，重写稿已保留，收尾未完成；请保留正文并刷新恢复');
+            globalThis.toastr?.warning(status);
+        } else if (!job.settled) {
+            const restored = (job.inplace || job.feedback || job.mvu)
+                ? await (job.inplace ? restoreInplace(job) : restore(job)).catch(cleanupError => { console.error('[Auto Rewrite] Cleanup', cleanupError); return false; })
+                : true;
+            if (job.mvuSeedRollback && chatKey() === job.key && getContext().chat[job.index] === job.source) {
+                rollbackDeferredMvuSeed(job.source, job.mvuSeedRollback);
+                void getContext().saveChat?.().catch(() => {});
+            }
+            if (installed && chatKey() === job.key) {
+                if (job.savedOnlyCancel) {
+                    setStatus('审稿意见已保存，点「复用审稿重写」可免重审直接重写');
+                    globalThis.toastr?.success('审稿意见已暂存！切好模型或随时点击「复用审稿重写」即可直接执行阶段 2。', '墨韵审校');
+                } else {
+                    const savedHint = isDual && job.critiqueSaved ? '（审稿意见已保存，点「复用审稿重试」免重跑第一轮）' : '';
+                    setStatus(restored
+                        ? (job.cancelled
+                            ? (isDual && job.critiqueSaved ? '重写已取消，原稿与审稿意见均已保留' : '重写已取消，原稿已恢复')
+                            : `重写未完成，原稿已保留${savedHint}`)
+                        : '聊天已变化，保留记录供检查，未覆盖新内容');
+                    if (!job.cancelled) globalThis.toastr?.warning(`${status}：${error.message}`);
+                }
+            }
+        } else if (installed && chatKey() === job.key) {
+            setStatus('回复版本已保留，保存或界面更新未完成');
+            globalThis.toastr?.warning(status);
+        }
+        if (!job.cancelled) console.error('[Auto Rewrite]', error);
+    } finally {
+        job.criticAbort?.abort();
+        clearInplacePrompts(job);
+        clearRewriterExtraPrompts(getContext(), job);
+        job.presetRoute?.release();
+        job.route?.release();
+        job.notice?.finish(Boolean(job.completed && !job.cancelled && !job.stopRequested));
+        showStaging();
+        if (running === job) running = null;
+        ui?.sync();
+        ui?.refresh();
+    }
+}
+
+async function recoverInterrupted() {
+    if (!installed || running || !isIdle()) return;
+    try {
+        const inplace = await recoverInplace();
+        const recovered = inplace || await recover();
+        if (recovered === 'stopped') setStatus('已恢复停止时保留的重写稿，原稿仍在上一版');
+        else if (recovered) setStatus('已清理中断的重写，原稿已恢复');
+    } catch (error) {
+        console.error('[Auto Rewrite] Recovery', error);
+    }
+    ui?.refresh();
+}
+
+function registerSlashCommands(ctx) {
+    const Parser = ctx?.SlashCommandParser;
+    const Cmd = ctx?.SlashCommand;
+    if (!Parser || typeof Parser.addCommandObject !== 'function' || !Cmd || typeof Cmd.fromProps !== 'function') return;
+    const commands = [
+        { name: 'rewrite', helpString: '打开「正文重写 · 审校工作台」独立界面。', callback: async () => { ui?.openWorkbench?.('overview'); return ''; } },
+        { name: 'rewrite-diff', helpString: '打开「正文重写 · 审校工作台」的多版本对比与 AI 审析页。', callback: async () => { ui?.openWorkbench?.('diff'); return ''; } },
+        { name: 'rewrite-now', helpString: '立即重写当前最新一条 AI 回复。', callback: async () => { await manualRewrite(); return ''; } },
+        { name: 'rewrite-reuse', helpString: '双模型模式下跳过阶段 1，直接复用本楼已保存的审稿意见执行阶段 2 重写。', callback: async () => { await reuseSavedCritiqueRewrite(); return ''; } },
+    ];
+    for (const def of commands) {
+        try {
+            Parser.addCommandObject(Cmd.fromProps({ ...def, returns: '空字符串' }));
+        } catch (err) {
+            console.warn(`[Auto Rewrite] Slash command /${def.name} skipped:`, err);
+        }
+    }
+}
+
+function suppressLegacyAutoRewrite(notify = false) {
+    const legacy = globalThis[LEGACY_RUNTIME];
+    if (legacy && typeof legacy.disable === 'function') {
+        try {
+            legacy.disable();
+            delete globalThis[LEGACY_RUNTIME];
+            if (notify) {
+                globalThis.toastr?.warning(
+                    '检测到同时安装了旧版「正文重写」，已自动接管停用旧版；建议在「管理扩展」中卸载或禁用旧版以免冲突。',
+                    '墨韵审校',
+                );
+            }
+            return true;
+        } catch (err) {
+            console.warn('[Auto Rewrite Studio] Failed suppressing legacy extension:', err);
+        }
+    }
+    return false;
+}
+
+export function enable() {
+    if (installed) return;
+    globalThis[STUDIO_RUNTIME]?.disable?.();
+    const tookOverLegacy = suppressLegacyAutoRewrite(false);
+    installed = true;
+    scheduler = createBackgroundScheduler(drainQueue);
+    globalThis[STUDIO_RUNTIME] = { disable };
+    const ctx = getContext();
+    const { eventTypes: events } = ctx;
+    if (tookOverLegacy) {
+        setTimeout(() => {
+            globalThis.toastr?.warning(
+                '检测到同时安装了旧版「正文重写」，已自动停用旧版由审校工作台接管；建议在「管理扩展」中卸载旧版。',
+                '墨韵审校',
+            );
+        }, 1800);
+    }
+
+    ui = createWorkbenchUI({
+        getSettings: settings,
+        saveSettings,
+        getView: view,
+        getMvuExtraStatus: () => inspectMvuExtraStatus(getContext()),
+        getDatabaseUpdateStatus: () => inspectDatabaseUpdateStatus(),
+        getStoryOracleStatus: () => inspectStoryOracleStatus(getContext()),
+        getMultiVersionFloors,
+        getRevisionHistory,
+        savePromptSnapshot,
+        restorePromptSnapshot,
+        onVersions: openVersions,
+        onRewrite: manualRewrite,
+        onReuseCritiqueRewrite: reuseSavedCritiqueRewrite,
+        onSaveCritiqueEdit: saveCritiqueEditForReply,
+        onClearSavedCritique: clearSavedCritiqueForReply,
+        onCancelJob: cancelOngoingJob,
+        onApplyQuickAndRewrite: applyQuickAndRewrite,
+        onJump: jump,
+        getRouting: () => routing.describe(settings()),
+        onRoute: value => { Object.assign(settings(), value); saveSettings(); },
+        getPresetRouting: () => presetRouting.describe(settings()),
+        onPresetRoute: value => { Object.assign(settings(), value); saveSettings(); },
+        onRefreshModels: signal => routing.refreshModels({ ...settings() }, signal),
+        onMainProfile: id => { routing.setMainProfile(id); ui?.sync(); ui?.refresh(); },
+        onMainModel: model => { routing.setMainModel(model); ui?.sync(); ui?.refresh(); },
+        onRefreshMainModels: signal => routing.refreshModels({ profileId: '', model: '' }, signal),
+        onMutation: () => markStaging(running),
+        onAuto: value => {
+            settings().auto = value;
+            saveSettings();
+            if (!value) clearPending();
+            if (!running) setStatus(value ? '等待下一次生成' : '自动重写已关闭');
+        },
+        onQuickChange: updateQuickDraft,
+        onLibraryChange: () => { saveSettings(); ui?.sync(); ui?.refresh(); },
+        onRestoreBuiltins: () => {
+            const changed = ensureBuiltinFeedbackPresets(settings(), { forceRestore: true });
+            if (changed) saveSettings();
+            ui?.sync();
+            ui?.refresh();
+            return changed;
+        },
+        getDefaults: () => ({
+            DEFAULT_FEEDBACK_NAME,
+            DEFAULT_FEEDBACK,
+            EXTENDED_FEEDBACK_NAME,
+            EXTENDED_FEEDBACK,
+            DEFAULT_CRITIC_SYSTEM_PROMPT,
+            DEFAULT_DUAL_HANDOFF_TEMPLATE,
+        }),
+    });
+
+    ui.install();
+    registerSlashCommands(ctx);
+
+    storyOracleBridge = createStoryOracleBridge({
+        getContext,
+        isEnabled: () => Boolean(settings().deferStoryOracleDiagnose),
+        isSingleChat,
+        isMvuDeferred: () => Boolean(running?.mvuDeferred || settings().deferMvuExtraAnalysis),
+        isRewritingNow: id => Boolean(
+            running
+            && running.generating
+            && !running.cancelled
+            && !running.stopRequested
+            && running.stage === 'rewrite'
+            && running.inplace
+            && Number(id) === running.index,
+        ),
+    });
+    storyOracleBridge.install(ctx);
+
+    subscribe(events.APP_READY, () => {
+        suppressLegacyAutoRewrite(true);
+        storyOracleBridge?.ensureOrder(getContext());
+        ui?.install();
+        void recoverInterrupted();
+    });
+    subscribe(events.SETTINGS_LOADED, () => { ui?.sync(); ui?.refresh(); });
+    for (const type of [
+        events.CONNECTION_PROFILE_CREATED, events.CONNECTION_PROFILE_UPDATED,
+        events.CONNECTION_PROFILE_DELETED, events.CONNECTION_PROFILE_LOADED,
+        events.CHATCOMPLETION_MODEL_CHANGED, events.SETTINGS_UPDATED,
+        events.OAI_PRESET_CHANGED_AFTER, events.PRESET_CHANGED, events.PRESET_DELETED,
+        events.CHARACTER_DELETED,
+    ]) {
+        if (type) subscribe(type, () => { ui?.sync(); ui?.refresh(); });
+    }
+    subscribe(events.PRESET_RENAMED, data => {
+        if (data?.apiId === 'openai' && data.oldName && settings().rewriterPreset === data.oldName) {
+            settings().rewriterPreset = String(data.newName || '');
+            saveSettings();
+        }
+        ui?.sync(); ui?.refresh();
+    });
+    subscribe(events.CHARACTER_RENAMED, (oldAvatar, newAvatar) => {
+        if (rebindCharacter(settings(), oldAvatar, newAvatar)) saveSettings();
+        ui?.sync(); ui?.refresh();
+    });
+    subscribe(events.GENERATION_STARTED, (type, options, dryRun) => {
+        if (dryRun) return;
+        storyOracleBridge?.ensureOrder(getContext());
+        if (mvuBusy()) {
+            if (running?.inplace) clearInplacePrompts(running);
+            clearRewriterExtraPrompts(getContext(), running);
+            return;
+        }
+        if (running) {
+            if (running.stage === 'critique') {
+                // Allow aux API (e.g. same_as_main generateRaw / quiet) during critique stage without self-cancelling
+                if (type === 'quiet') return;
+                running.cancelled = true;
+                running.criticAbort?.abort();
+                running.timing.finishedAt ??= Date.now();
+                setStatus('已由其他生成流程接管');
+                return;
+            }
+            if (running.inplace) {
+                if (type === 'quiet') {
+                    clearInplacePrompts(running);
+                    clearRewriterExtraPrompts(getContext(), running);
+                    return;
+                }
+                const rootSwipe = running.awaitingNativeSwipe && !running.nativeStarted && type === 'swipe';
+                const toolContinuation = running.nativeStarted && type === 'normal' && ownsInplace(running)
+                    && getContext().chat.slice(running.index + 1).some(m => Array.isArray(m.extra?.tool_invocations));
+                if (rootSwipe || toolContinuation) {
+                    running.replyReceived = false;
+                    running.nativeStarted = true;
+                    updateInplacePrompts(running, type);
+                    const curCtx = getContext();
+                    applyRewriterExtensionPrompts(curCtx, running, type, {
+                        fallbackTailToInChat: curCtx.mainApi !== 'openai',
+                        promptTypes: core.extension_prompt_types,
+                        promptRoles: core.extension_prompt_roles,
+                    });
+                    running.extraPromptArmed = Boolean(running.extraPromptPlan?.enabled);
+                    return;
+                }
+            }
+            if (type === 'quiet') {
+                clearRewriterExtraPrompts(getContext(), running);
+            } else if (!running.inplace && running.generating && options?.automatic_trigger) {
+                const curCtx = getContext();
+                applyRewriterExtensionPrompts(curCtx, running, type || 'normal', {
+                    fallbackTailToInChat: curCtx.mainApi !== 'openai',
+                    promptTypes: core.extension_prompt_types,
+                    promptRoles: core.extension_prompt_roles,
+                });
+                running.extraPromptArmed = Boolean(running.extraPromptPlan?.enabled);
+            }
+            if (!running.generating || !options?.automatic_trigger) {
+                running.cancelled = true;
+                clearRewriterExtraPrompts(getContext(), running);
+                if (running.inplace) clearInplacePrompts(running);
+                running.route?.release();
+                running.presetRoute?.release();
+                running.timing.finishedAt ??= Date.now();
+                setStatus('已由其他生成流程接管');
+            }
+            return;
+        }
+        clearPending();
+        cycle = {
+            id: ++sequence,
+            key: chatKey(),
+            attempted: false,
+            eligible: [undefined, 'normal', 'regenerate', 'swipe'].includes(type) && isSingleChat(getContext()),
+        };
+        ui?.refresh();
+    });
+    subscribe(events.MESSAGE_RECEIVED, (id, type) => {
+        if (running?.generating && !running.generationFinished && !running.stopRequested
+            && type !== 'quiet' && sameJob(running) && Number(id) === getContext().chat.length - 1
+            && (running.inplace ? ownsInplace(running) : ownsTail(running))) {
+            running.replyReceived = true;
+            setStatus(mvuBusy() ? '正文已收到，正在解析 MVU 变量' : '正文已收到，正在完成酒馆收尾');
+        }
+        markStaging(running);
+        ui?.refresh();
+        if (running || !settings().auto || !cycle?.eligible || cycle.attempted || type === 'first_message') return;
+        const currentCtx = getContext();
+        const stream = currentCtx.streamingProcessor;
+        if (stream?.isStopped || stream?.abortController?.signal.aborted) return;
+        const message = currentCtx.chat.at(-1);
+        const text = message?.mes;
+        if (chatKey(currentCtx) !== cycle.key || Number(id) !== currentCtx.chat.length - 1 || !message
+            || message.is_user || message.is_system || !text?.trim() || text.trim() === '...') return;
+        pending = { cycleId: cycle.id, key: cycle.key, index: Number(id), message, text, swipeId: message.swipe_id ?? 0 };
+        cycle.notice ??= beginNotice();
+        queue();
+    });
+    subscribe(events.GENERATION_ENDED, () => {
+        if (!running) mvuReadyAt = Date.now() + 3100;
+        ui?.refresh();
+        queue();
+    });
+    subscribe('generation-notifications:finished', queue);
+    subscribe(events.MESSAGE_EDITED, id => {
+        if (pending && Number(id) === pending.index) {
+            clearPending();
+            setStatus('回复已编辑，已取消本次自动重写');
+        }
+    });
+    subscribe(events.MESSAGE_SWIPED, async id => {
+        const currentCtx = getContext();
+        if (running || Number(id) !== currentCtx.chat.length - 1) return;
+        if (syncMvuChat(currentCtx.chat[Number(id)])) await currentCtx.saveChat();
+    });
+    // ===== FIX(gemini-tail) =====
+    // Gemini / AI Studio（含转发到它的 OpenAI 兼容代理）不接受「最后一条是 model/assistant
+    // 回合」的请求，会直接 HTTP 400: "Requests ending with a model turn are not supported."
+    // 本插件的同楼重写会把上一版正文当作 assistant 回灌，因此请求很容易以 assistant 结尾。
+    // 这里在发包数组的最终形态上兜底：只要末尾是 assistant，就补一条 user 收尾指令。
+    // 想关闭全局兜底（仅重写阶段生效），把 FORCE_USER_TAIL_GLOBAL 改成 false 即可。
+    const FORCE_USER_TAIL_GLOBAL = true;
+    const USER_TAIL_SOURCES = new Set(['makersuite', 'vertexai', 'google', 'custom', 'openai', 'azureopenai', 'openrouter']);
+    const USER_TAIL_TEXT = '【收尾指令】上面是你上一轮已经写好的内容。请直接输出按最新要求生成的完整正文，不要解释、不要复述本条指令。';
+
+    // 保证「修改意见」是发包的最后一条：不管它是被哪条路径插入、插到了第几层，
+    // 这里都把它挪到最末尾；如果扫不到（正则/模板改写过内容），就直接补一条。
+    function forceFeedbackLast(chatMessages, job) {
+        if (!Array.isArray(chatMessages) || chatMessages.length === 0) return false;
+        const raw = String(job?.inplaceFeedback || '').trim();
+        if (raw.length < 8) return false;
+        const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
+        const probe = norm(raw).slice(0, 20);
+        const last = chatMessages[chatMessages.length - 1];
+        if (last && last.role === 'user' && typeof last.content === 'string' && norm(last.content).startsWith(probe)) {
+            return false; // 已经在最末尾
+        }
+        for (let i = chatMessages.length - 2; i >= 0; i--) {
+            const m = chatMessages[i];
+            if (m && m.role === 'user' && typeof m.content === 'string' && norm(m.content).includes(probe)) {
+                chatMessages.splice(i, 1);
+                break;
+            }
+        }
+        chatMessages.push({ role: 'user', content: raw });
+        console.debug('[Auto Rewrite] FIX: 修改意见已放到发包最末尾');
+        return true;
+    }
+
+    function ensureUserTail(chatMessages, scope = 'rewrite') {
+        if (!Array.isArray(chatMessages) || chatMessages.length === 0) return false;
+        const last = chatMessages[chatMessages.length - 1];
+        const role = String(last?.role || '').toLowerCase();
+        if (role !== 'assistant' && role !== 'model') return false;
+        if (Array.isArray(last?.tool_calls) && last.tool_calls.length > 0) return false;
+        if (scope !== 'rewrite') {
+            if (!FORCE_USER_TAIL_GLOBAL) return false;
+            const settings = getContext()?.chatCompletionSettings;
+            const source = String(settings?.chat_completion_source || '').toLowerCase();
+            if (!USER_TAIL_SOURCES.has(source)) return false;
+        }
+        chatMessages.push({ role: 'user', content: USER_TAIL_TEXT });
+        console.debug(`[Auto Rewrite] FIX: 末尾为 assistant，已补一条 user 收尾（scope=${scope}）`);
+        return true;
+    }
+    // ===== /FIX(gemini-tail) =====
+
+    subscribe(events.CHAT_COMPLETION_PROMPT_READY, eventData => {
+        if (!eventData || eventData.dryRun || !Array.isArray(eventData.chat)) return;
+        const isRewritePrompt = Boolean(running && running.generating && !running.cancelled && running.stage === 'rewrite');
+        if (isRewritePrompt) {
+            // 末尾注入条目仍按原逻辑：MVU 解析中不抢注入；但兜底不受此限制。
+            if (!mvuBusy() && running.extraPromptArmed) {
+                const curCtx = getContext();
+                applyTailRewriterPrompts(eventData.chat, running, {
+                    substituteParams: typeof curCtx?.substituteParams === 'function' ? text => curCtx.substituteParams(text) : undefined,
+                });
+            }
+            forceFeedbackLast(eventData.chat, running);
+            ensureUserTail(eventData.chat, 'rewrite');
+            return;
+        }
+        ensureUserTail(eventData.chat, 'global');
+    });
+    subscribe(events.GENERATION_STOPPED, generationId => {
+        if (typeof generationId === 'string' && generationId) return;
+        clearPending();
+        cycle = null;
+        const job = running;
+        if (job && !job.cancelled) {
+            if (job.stage === 'critique') {
+                job.cancelled = true;
+                job.criticAbort?.abort();
+                job.timing.finishedAt ??= Date.now();
+                setStatus('已停止独立审稿');
+                return;
+            }
+            const draft = stoppedReply(job);
+            job.timing.finishedAt ??= Date.now();
+            if (draft || job.settled) {
+                job.stopRequested = true;
+                if (draft && !job.settled) {
+                    job.stoppedIndex = getContext().chat.indexOf(draft);
+                    job.stoppedDraft = structuredClone(draft);
+                    if (job.inplace) rememberStoppedInplace(job);
+                    else rememberStoppedFallback(job);
+                    clearInplacePrompts(job);
+                    clearRewriterExtraPrompts(getContext(), job);
+                    job.route?.release();
+                    job.presetRoute?.release();
+                    void getContext().saveChat().catch(error => console.error('[Auto Rewrite] Save stopped draft', error));
+                }
+            } else {
+                job.cancelled = true;
+                clearRewriterExtraPrompts(getContext(), job);
+                job.route?.release();
+                job.presetRoute?.release();
+            }
+        }
+        markStaging(running);
+        setStatus(job?.stopRequested ? '已停止接收，正在保存当前重写稿' : running ? '未收到重写正文，正在恢复原稿' : '已停止生成');
+    });
+    for (const type of [
+        events.CHAT_CHANGED, events.MAIN_API_CHANGED, events.OAI_PRESET_CHANGED_BEFORE,
+        events.CONNECTION_PROFILE_LOADED,
+    ]) {
+        subscribe(type, () => {
+            clearPending();
+            cycle = null;
+            if (running) {
+                running.cancelled = true;
+                running.criticAbort?.abort();
+                clearRewriterExtraPrompts(getContext(), running);
+                running.route?.release();
+                running.presetRoute?.release();
+                running.timing.finishedAt ??= Date.now();
+            }
+            setStatus('上下文已切换，等待下一次生成');
+            ui?.sync();
+            void recoverInterrupted();
+        });
+    }
+    subscribe(events.CHAT_LOADED, () => { ui?.install(); void recoverInterrupted(); });
+    for (const type of [
+        events.MESSAGE_SWIPED, events.MESSAGE_UPDATED, events.MESSAGE_EDITED, events.MESSAGE_DELETED,
+        events.CHARACTER_MESSAGE_RENDERED, events.MORE_MESSAGES_LOADED,
+    ]) {
+        subscribe(type, () => ui?.refresh());
+    }
+    subscribe(events.MESSAGE_SENT, id => {
+        if (running && getContext().chat[Number(id)] !== running.feedback) {
+            running.cancelled = true;
+            running.criticAbort?.abort();
+            clearRewriterExtraPrompts(getContext(), running);
+            running.route?.release();
+            running.presetRoute?.release();
+            running.timing.finishedAt ??= Date.now();
+            showStaging();
+        }
+    });
+    $(document).on('input.autoRewriteComposer change.autoRewriteComposer', '#send_textarea, #file_form_input', () => ui?.refresh());
+    document.addEventListener('visibilitychange', resumeBackgroundWork);
+    window.addEventListener('pageshow', resumeBackgroundWork);
+    void recoverInterrupted();
+}
+
+function resumeBackgroundWork() {
+    if (!installed) return;
+    ui?.sync();
+    ui?.refresh();
+    queue();
+    if (!document.hidden) void recoverInterrupted();
+}
+
+export function disable() {
+    installed = false;
+    streamGuard.reset();
+    clearPending();
+    cycle = null;
+    scheduler?.dispose();
+    scheduler = null;
+    disposeBackgroundDelays();
+    document.removeEventListener('visibilitychange', resumeBackgroundWork);
+    window.removeEventListener('pageshow', resumeBackgroundWork);
+    const job = running;
+    if (job) {
+        job.cancelled = true;
+        job.criticAbort?.abort();
+        clearInplacePrompts(job);
+        clearRewriterExtraPrompts(getContext(), job);
+        job.presetRoute?.release();
+        job.route?.release();
+        if (job.generating) getContext().stopGeneration();
+    }
+    const ctx = getContext();
+    storyOracleBridge?.dispose(ctx);
+    storyOracleBridge = null;
+    for (const [type, handler] of subscriptions.splice(0)) ctx.eventSource.removeListener(type, handler);
+    $(document).off('.autoRewriteComposer');
+    ui?.dispose();
+    ui = null;
+    showStaging();
+}
+
+if (typeof window !== 'undefined' && typeof window.jQuery === 'function') {
+    window.jQuery(enable);
+}
